@@ -3,6 +3,7 @@ import SquadImport from "@/components/SquadImport";
 import SquadTable from "@/components/SquadTable";
 import SquadExport from "@/components/SquadExport";
 import SquadUpdateButton from "@/components/SquadUpdateButton";
+import { gameCrest } from "@/lib/game-images";
 import GameSettingsSync from "@/components/GameSettingsSync";
 import {
   IndexError,
@@ -101,11 +102,7 @@ export default async function SquadPage({
   }
   const isLinked = Boolean(club && linked === club.teamId);
   // Logo du club : seulement une image hébergée par le jeu (stockage Vercel).
-  const crest =
-    club?.crest &&
-    /^https:\/\/[a-z0-9]+\.public\.blob\.vercel-storage\.com\//.test(club.crest)
-      ? club.crest
-      : null;
+  const crest = gameCrest(club?.crest);
   const here = club
     ? `/squad?club=${encodeURIComponent(club.teamId)}`
     : "/squad";
@@ -152,9 +149,10 @@ export default async function SquadPage({
 
       {club && (
         <SquadUpdateButton
-          key={`${club.teamId}:${club.requestedAt}:${club.fetchedAt}`}
+          key={club.teamId}
           teamId={club.teamId}
           requestedAt={club.requestedAt}
+          own={isLinked}
           primary={isLinked || !session}
           title={
             isLinked

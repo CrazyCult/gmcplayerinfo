@@ -28,6 +28,12 @@ export const botConfigured = (env) => !!(env.GC_BOT_EMAIL && env.GC_BOT_PASSWORD
 
 const b64url = (s) => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const ref = (env) => new URL(env.GC_SUPABASE_URL).hostname.split('.')[0];
+// Le jeu sert son Supabase sous son propre domaine (api.gamechase.io, relevé le
+// 26/12/2026). @supabase/ssr tire le nom du cookie du premier mot du domaine :
+// selon la configuration du jeu, « sb-api-… » ou « sb-<projet>-… ». On essaie les
+// noms connus et on garde celui que le jeu accepte.
+const GAME_AUTH = 'https://api.gamechase.io';
+const cookieRefs = (env) => [...new Set([ref(env), 'api', 'teffakezggfkrlcdlaox'])];
 
 async function meta(env, k) {
   const r = await env.DB.prepare('SELECT v FROM db_meta WHERE k = ?1').bind(k).first();
@@ -50,9 +56,17 @@ function loginError(e) {
   return 'connexion du compte lecteur refusée' + (e ? ` (${e.status}${e.why ? ' ' + e.why : ''})` : '');
 }
 async function auth(env, grant, body) {
-  const res = await fetch(`${env.GC_SUPABASE_URL.replace(/\/+$/, '')}/auth/v1/token?grant_type=${grant}`, {
-    method: 'POST', headers: { apikey: env.GC_SUPABASE_ANON, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-  });
+  // Adresse réglée d'abord, puis le domaine du jeu si elle ne répond plus.
+  let res = null;
+  for (const base of new Set([env.GC_SUPABASE_URL.replace(/\/+$/, ''), GAME_AUTH])) {
+    try {
+      res = await fetch(`${base}/auth/v1/token?grant_type=${grant}`, {
+        method: 'POST', headers: { apikey: env.GC_SUPABASE_ANON, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+    } catch (_) { continue; }
+    if (res.status !== 404 && res.status < 500) break;
+  }
+  if (!res) { lastAuthError = { status: 0, why: 'service de connexion injoignable' }; return null; }
   if (!res.ok) {
     // Ne garde que le code d'erreur de Supabase (jamais la requête ni la session).
     let why = '';
@@ -65,11 +79,13 @@ async function auth(env, grant, body) {
   return { ...s, expires_at: s.expires_at || Math.floor(Date.now() / 1000) + (+s.expires_in || 3600) };
 }
 async function session(env, force) {
-  let s = force ? null : await meta(env, 'bot:session');
+  const saved = await meta(env, 'bot:session');
+  let s = force ? null : saved;
   if (s && s.expires_at * 1000 - Date.now() > 5 * 60e3) return s;
   if (s && s.refresh_token) s = await auth(env, 'refresh_token', { refresh_token: s.refresh_token });
   else s = null;
   if (!s) s = await auth(env, 'password', { email: env.GC_BOT_EMAIL, password: env.GC_BOT_PASSWORD });
+  if (s && saved && saved.cookieRef) s.cookieRef = saved.cookieRef;
   if (s) await setMeta(env, 'bot:session', s);
   return s;
 }
@@ -82,8 +98,29 @@ export function sessionCookie(projectRef, s) {
   for (let i = 0, k = 0; i < value.length; i += COOKIE_CHUNK, k++) parts.push(`${name}.${k}=${value.slice(i, i + COOKIE_CHUNK)}`);
   return parts.join('; ');
 }
+// Session non reconnue : 401, ou renvoi vers la page de connexion.
+const refused = (r) => r.status === 401 || (r.status >= 300 && r.status < 400 && /\/login(?:[/?#]|$)/.test(r.headers.get('location') || ''));
+// s = null : lecture publique, sans session (les fiches /api/players/{id}).
 async function gameGet(env, path, s, rsc) {
-  const headers = { Accept: rsc ? '*/*' : 'application/json', Cookie: sessionCookie(ref(env), s), 'User-Agent': 'Mozilla/5.0 (GMC Player Info reader)' };
+  if (!s) return gameFetch(env, path, null, null, rsc);
+  const current = s.cookieRef || ref(env);
+  const res = await gameFetch(env, path, s, current, rsc);
+  if (!refused(res) || s.probed) return res;
+  s.probed = true;      // une seule recherche du bon nom par passage
+  for (const name of cookieRefs(env)) {
+    if (name === current) continue;
+    const other = await gameFetch(env, path, s, name, rsc);
+    if (refused(other)) continue;
+    s.cookieRef = name;
+    const { probed, ...keep } = s;
+    await setMeta(env, 'bot:session', keep);
+    return other;
+  }
+  return res;
+}
+async function gameFetch(env, path, s, cookieRef, rsc) {
+  const { cookieRef: _name, probed: _probed, ...session } = s || {};
+  const headers = { Accept: rsc ? '*/*' : 'application/json', ...(s ? { Cookie: sessionCookie(cookieRef, session) } : {}), 'User-Agent': 'Mozilla/5.0 (GMC Player Info reader)' };
   if (rsc) headers.RSC = '1';
   const res = await fetch(GAME + path, { headers, redirect: 'manual' });
   // Pages : le jeu envoie certains comptes de /gamev2/… vers /gamev3/… ; on
@@ -114,12 +151,22 @@ function scanJson(text, key, open, close) {
     try { const v = JSON.parse(text.slice(start, end + 1)); return [v, end]; } catch (_) { from = end + 1; }
   }
 }
+/**
+ * Liste qui appartient à un autre club (true), au bon club (false) ou qui ne le
+ * dit pas (null). Depuis décembre 2026, la page d'un club contient aussi
+ * l'effectif du visiteur : sans ce contrôle, il était enregistré à sa place.
+ */
+export function otherClub(players, teamId) {
+  const known = (players || []).filter(p => p && typeof p.club_id === 'string');
+  if (!known.length || !teamId) return null;
+  return known.filter(p => p.club_id === teamId).length * 2 < known.length;
+}
 export function clubPlayers(text, teamId) {
   let from = 0;
   while (from < text.length) {
     const [arr, end] = scanJson(text.slice(from), '"players":[', '[', ']');
     if (end == null) break;
-    if (Array.isArray(arr) && arr.length && arr[0] && 'overall' in arr[0] && 'id' in arr[0]) return arr;
+    if (Array.isArray(arr) && arr.length && arr[0] && 'overall' in arr[0] && 'id' in arr[0] && !otherClub(arr, teamId)) return arr;
     from += end + 1;
   }
   // Seulement les joueurs du club (la page peut citer d'autres joueurs).
@@ -167,8 +214,10 @@ export function rscPlayers(text) {
 }
 export const initialPlayer = (text) => scanJson(text, '"initialPlayer":{', '{', '}')[0] || null;
 const crestOf = (text, teamId) => {
-  const crests = text.match(/https:\/\/[a-z0-9]+\.public\.blob\.vercel-storage\.com\/[^"\\\s]*crest[^"\\\s]*/gi) || [];
-  const c = crests.find(u => u.includes(teamId)) || crests[0] || null;
+  // Seulement un logo rattaché à ce club : la page contient aussi celui du visiteur.
+  const crests = text.match(/https:\/\/(?:[a-z0-9]+\.public\.blob\.vercel-storage\.com|api\.gamechase\.io\/storage)\/[^"\\\s]*crest[^"\\\s]*/gi) || [];
+  const own = (text.match(/\{[^{}]*\}/g) || []).filter(o => o.includes(`"${teamId}"`)).join(' ');
+  const c = crests.find(u => u.includes(teamId)) || crests.find(u => own.includes(u)) || null;
   return c && c.length <= 300 ? c : undefined;
 };
 
@@ -196,11 +245,14 @@ async function begin(env) {
   const now = Date.now();
   // Réglages changés (clé, adresse) : la pause d'échec de connexion est levée.
   const cfg = [env.GC_SUPABASE_URL, env.GC_SUPABASE_ANON, env.GC_BOT_EMAIL].map(x => String(x).length + ':' + String(x).slice(-6)).join('|');
-  if (st.pausedUntil && now < st.pausedUntil && st.cfg === cfg) return { result: { paused: st.error } };
+  // Session refusée ou connexion impossible : les fiches publiques restent
+  // lisibles. Jeu qui demande de ralentir ou compte interdit : on ne lit rien.
+  if (st.pausedUntil && now < st.pausedUntil && st.cfg === cfg)
+    return { result: { paused: st.error }, st, anonymous: !/ralentir|interdit/.test(st.error || '') };
   const save = (patch) => setMeta(env, 'bot:status', { ...st, ...patch, cfg, t: Date.now() });
   lastAuthError = null;
   let s = await session(env);
-  if (!s) { const error = loginError(lastAuthError); await save({ ok: false, error, pausedUntil: now + PAUSE.login }); return { result: { error: 'login', detail: error } }; }
+  if (!s) { const error = loginError(lastAuthError); await save({ ok: false, error, pausedUntil: now + PAUSE.login }); return { result: { error: 'login', detail: error }, st, anonymous: true }; }
   return { st, save, s };
 }
 // Demandes du site (fiches de joueurs, effectifs entiers) : servies avant tout.
@@ -224,6 +276,8 @@ function whyFailed(r, text, what) {
 // Fiche complète par l'API du jeu (/api/players/{id}) : même réponse en v2 et
 // en v3, 51 sous-attributs, ~3 Ko. Repli si les pages ne donnent rien.
 const API_PER_RUN = 12;               // fiches lues par passage (limite d'appels Cloudflare)
+const API_PER_RUN_ANON = 18;          // sans session : aucune page de la base à lire en plus
+const API_TRIES = 3, API_STATE_MS = 60 * 60e3;
 async function apiPlayer(env, id, s) {
   const r = await gameGet(env, '/api/players/' + encodeURIComponent(id), s);
   if (!r.ok || !/json/.test(r.headers.get('content-type') || '')) return { r, p: null };
@@ -232,29 +286,48 @@ async function apiPlayer(env, id, s) {
   return { r, p: p && p.id === id && typeof p.overall === 'number' && p.attributes && typeof p.attributes === 'object' ? p : null };
 }
 const stop = (r) => [401, 403, 429].includes(r.status) || (r.status >= 300 && r.status < 400);
+// Seuls un ralentissement demandé ou un refus net arrêtent tout ; une session
+// refusée ne doit pas bloquer les autres demandes.
+const halt = (r) => [403, 429].includes(r.status);
 const pause = (env) => new Promise(res => setTimeout(res, env.READER_GAP_MS != null ? Math.min(+env.READER_GAP_MS, 250) : 250));
 
 // Effectif par l'API, joueur par joueur (en plusieurs passages si besoin) : la
 // liste des joueurs du club vient de la base ; l'instantané part à la fin.
 async function clubViaApi(env, call, s, teamId) {
   const key = 'bot:club:' + teamId;
-  const st = (await meta(env, key)) || { ids: null, got: {}, since: Date.now() };
-  if (!st.ids) st.ids = ((await env.DB.prepare('SELECT id FROM site_players WHERE team_id = ?1 LIMIT 120').bind(teamId).all()).results || []).map(x => x.id);
+  let st = await meta(env, key);
+  // Lecture abandonnée il y a longtemps : on repart de zéro (fiches périmées).
+  if (!st || Date.now() - (st.since || 0) > API_STATE_MS) st = { ids: null, got: {}, since: Date.now() };
+  st.tries = st.tries || {};
+  // Joueurs connus du club : catalogue, dernier instantané et base du jeu (les
+  // trois peuvent diverger) ; club_id de chaque fiche tranche à la fin.
+  if (!st.ids) {
+    const rows = (await env.DB.prepare(`SELECT id FROM site_players WHERE team_id = ?1
+      UNION SELECT id FROM db_players WHERE club_id = ?1
+      UNION SELECT json_extract(p.value, '$.id') FROM clubs c, json_each(CASE WHEN json_valid(c.players) THEN c.players ELSE '[]' END) p
+        WHERE c.team_id = ?1 LIMIT 160`).bind(teamId).all()).results || [];
+    st.ids = rows.map(x => x.id).filter(x => typeof x === 'string');
+  }
   if (!st.ids.length) { await env.DB.prepare('DELETE FROM db_meta WHERE k = ?1').bind(key).run(); return { error: 'aucun joueur connu pour ce club' }; }
   const todo = st.ids.filter(id => !st.got[id]);
   let read = 0, last = null;
-  for (const id of todo.slice(0, API_PER_RUN)) {
+  for (const id of todo.slice(0, s ? API_PER_RUN : API_PER_RUN_ANON)) {
     if (read) await pause(env);
     const { r, p } = await apiPlayer(env, id, s);
     last = r; read++;
     if (p) st.got[id] = p;
     else if (stop(r)) break;
-    else st.got[id] = false;    // joueur parti, fiche refusée : on n'insiste pas
+    // Joueur disparu du jeu : ignoré. Panne passagère : réessayée au passage suivant.
+    else if (r.status === 404 || (st.tries[id] = (st.tries[id] || 0) + 1) >= API_TRIES) st.got[id] = false;
   }
   const left = st.ids.filter(id => st.got[id] === undefined).length;
-  if (left && !(last && stop(last))) { await setMeta(env, key, st); return { partial: st.ids.length - left, total: st.ids.length }; }
+  if (left && !(last && stop(last))) { await setMeta(env, key, st);
+    // Rend la demande : la suite est lue dès la minute suivante.
+    await env.DB.prepare('DELETE FROM leases WHERE team_id = ?1').bind(teamId).run();
+    return { partial: st.ids.length - left, total: st.ids.length }; }
   if (left) { await setMeta(env, key, st); return { error: `API ${last.status}`, stopped: last }; }
-  const players = Object.values(st.got).filter(Boolean);
+  // Un joueur vendu depuis n'est plus dans l'effectif.
+  const players = Object.values(st.got).filter(p => p && (p.club_id == null || p.club_id === teamId));
   await env.DB.prepare('DELETE FROM db_meta WHERE k = ?1').bind(key).run();
   if (!players.length) return { error: 'aucune fiche lue par l\'API' };
   const refused = await sendClub(call, teamId, players);
@@ -286,21 +359,21 @@ async function serveRequests(env, call, s) {
     // 1. L'API (légère, indépendante de la version du jeu), 2. la page.
     const a = await apiPlayer(env, id, s);
     let p = a.p, why = '';
-    if (!p && !stop(a.r)) {
+    if (!p && !stop(a.r) && s) {
       const r = await gameGet(env, '/gamev2/players/' + encodeURIComponent(id), s, true);
       const text = r.ok ? await r.text() : '';
       p = text ? initialPlayer(text) : null;
-      if (!(p && p.id === id && p.attributes)) { p = null; why = `API ${a.r.status}, page : ${whyFailed(r, text, 'fiche')}`; if (stop(r)) { failed.push(`joueur ${id} : ${why}`); return { served, failed, progress }; } }
+      if (!(p && p.id === id && p.attributes)) { p = null; why = `API ${a.r.status}, page : ${whyFailed(r, text, 'fiche')}`; if (halt(r)) { failed.push(`joueur ${id} : ${why}`); return { served, failed, progress }; } }
     } else if (!p) why = `API ${a.r.status}`;
     if (p) { await call('/v1/players', { players: [{ fetchedAt: Date.now(), player: p }] }); served++; continue; }
     failed.push(`joueur ${id} : ${why}`);
     // Identifiant inconnu du jeu : la demande est retirée (pas de relecture en boucle).
     if (a.r.status === 404) await call('/v1/players', { players: [], missing: [id] });
-    if (stop(a.r)) return { served, failed, progress };
+    if (halt(a.r)) return { served, failed, progress };
   }
   for (const teamId of (asked && asked.assigned) || []) {
     // Lecture par l'API déjà commencée : on la continue.
-    let viaApi = !!(await meta(env, 'bot:club:' + teamId));
+    let viaApi = !s || !!(await meta(env, 'bot:club:' + teamId));
     if (!viaApi) {
       const r = await gameGet(env, '/gamev2/club/' + encodeURIComponent(teamId), s, true);
       const text = r.ok ? await r.text() : '';
@@ -310,7 +383,7 @@ async function serveRequests(env, call, s) {
         if (refused) failed.push(`club ${teamId} : ${refused}`); else served++;
         continue;
       }
-      if ([401, 429].includes(r.status)) { failed.push(`club ${teamId} : ${whyFailed(r, text, 'effectif')}`); return { served, failed, progress }; }
+      if (r.status === 429) { failed.push(`club ${teamId} : ${whyFailed(r, text, 'effectif')}`); return { served, failed, progress }; }
       viaApi = true;   // page v3 (cartes sans données) ou page absente : l'API joueur par joueur
     }
     const res = await clubViaApi(env, call, s, teamId);
@@ -321,13 +394,25 @@ async function serveRequests(env, call, s) {
   return { served, failed, progress };
 }
 const today = () => new Date().toISOString().slice(0, 10);
+// Sans session : les demandes du site sont quand même servies par les fiches publiques.
+async function anonymousRequests(env, call, b) {
+  const { served, failed, progress } = await serveRequests(env, call, null);
+  if (served || failed.length) {
+    const st = (await meta(env, 'bot:status')) || b.st, day = today();
+    const slow = failed.some(f => /API 429/.test(f));
+    await setMeta(env, 'bot:status', { ...st, day, pagesToday: st.day === day ? st.pagesToday || 0 : 0,
+      requestsToday: (st.day === day ? st.requestsToday || 0 : 0) + served, requestError: failed.join(' ; ').slice(0, 1500),
+      ...(slow ? { error: 'le jeu demande de ralentir', pausedUntil: Date.now() + PAUSE.rate } : {}) });
+  }
+  return { ...b.result, requests: served, ...(progress.length ? { progress } : {}), ...(failed.length ? { failed } : {}) };
+}
 /**
  * Demande faite sur le site : servie tout de suite (appelé juste après la
  * demande), sans attendre le passage de la minute.
  */
 export async function botRequests(env, call) {
   const b = await begin(env);
-  if (b.result) return b.result;
+  if (b.result) return b.anonymous ? anonymousRequests(env, call, b) : b.result;
   const { served, failed, progress } = await serveRequests(env, call, b.s);
   if (served || failed.length) {
     const st = (await meta(env, 'bot:status')) || b.st, day = today();
@@ -410,7 +495,7 @@ async function gameAlerts(env, s) {
 
 export async function botStep(env, call) {
   const b = await begin(env);
-  if (b.result) return b.result;
+  if (b.result) return b.anonymous ? anonymousRequests(env, call, b) : b.result;
   const { st, save } = b;
   let s = b.s;
   let limit = Math.max(1, Math.min(20, parseInt(env.READER_PAGES || '', 10) || PAGES_PER_RUN));
@@ -449,6 +534,14 @@ export async function botStep(env, call) {
     ...(alerts ? { alertError: alerts.error || '', alertT: Date.now() } : {}),
     ...(served || failed.length ? { requestError: failed.join(' ; ').slice(0, 1500) } : {}) });
   return { done, tasks: tasks.length, requests: served, ...(alerts ? { alerts: alerts.error || alerts.sent } : {}), ...(progress.length ? { progress } : {}), ...(failed.length ? { failed } : {}) };
+}
+
+/** Raison simple d'une attente, affichable sur le site (sans détail technique). */
+export async function botWaiting(env) {
+  if (!botConfigured(env)) return 'off';
+  const st = (await meta(env, 'bot:status')) || {};
+  if (!(st.pausedUntil > Date.now())) return st.requestError ? 'error' : 'ok';
+  return /ralentir/.test(st.error || '') ? 'slow' : /interdit/.test(st.error || '') ? 'blocked' : 'login';
 }
 
 /** État pour les statistiques (jamais la session). */

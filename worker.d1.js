@@ -4,7 +4,7 @@
 // Accès réservé aux installations ayant une licence valide (même signature
 // ECDSA que l'extension).
 
-import { botConfigured, botPublicStatus, botRequests, botStep } from './worker.bot.js';
+import { botConfigured, botPublicStatus, botRequests, botStep, botWaiting, otherClub } from './worker.bot.js';
 const PRIVACY_HTML = `<!doctype html><html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>GMC Companion : politique de confidentialité</title>
 <style>body{font:16px/1.6 system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;color:#1b2430}h1{color:#e0661b}h2{margin-top:28px}</style></head><body>
@@ -57,7 +57,7 @@ function parseSlice(a) {
 const DB_MARKET_MS = 55 * 60e3;      // marché et prêts : relus chaque heure
 const DB_FULL_MS = 24 * 3600e3;      // base complète : un tour par jour au plus
 const DB_LEASE_MS = 10 * 60e3;
-const CREST_RE = /^https:\/\/[a-z0-9]+\.public\.blob\.vercel-storage\.com\/[^\s"'<>]{1,250}$/;
+const CREST_RE = /^https:\/\/(?:[a-z0-9]+\.public\.blob\.vercel-storage\.com|api\.gamechase\.io\/storage\/v1\/object\/public)\/[^\s"'<>]{1,250}$/;
 const HISTORY_MAX = 150000; // historique d'OVR brut (caractères JSON)
 const REQUEST_TTL = 24 * 3600e3, REQUEST_MAX_PENDING = 300;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -730,7 +730,11 @@ async function siteClubRequest(req, env, url, json) {
     LEFT JOIN site_clubs n ON n.team_id = wanted.team_id
     LEFT JOIN site_requests r ON r.team_id = wanted.team_id
     LEFT JOIN club_extras x ON x.team_id = wanted.team_id`).bind(teamId).first();
-  const c = row?.fetched_at != null ? row : null;
+  // Instantané enregistré sous le mauvais club : comme s'il n'existait pas, le
+  // club est redemandé.
+  let foreign = false;
+  if (row?.fetched_at != null) try { foreign = otherClub(JSON.parse(row.players), teamId) === true; } catch (_) {}
+  const c = row?.fetched_at != null && !foreign ? row : null;
   const n = row?.name != null ? row : null;
   let players = [];
   if (c) {
@@ -761,7 +765,7 @@ async function siteClubRequest(req, env, url, json) {
       WHERE r.requested_at > ?1 AND (c.fetched_at IS NULL OR c.fetched_at < r.requested_at) LIMIT ${REQUEST_MAX_PENDING})`)
       .bind(now - REQUEST_TTL).first();
     if (!pending && count.n >= REQUEST_MAX_PENDING) return json({ error: 'Trop de demandes en attente' }, 429);
-    requestedAt = Math.max(now, (c?.fetched_at ?? 0) + 1);
+    requestedAt = Math.max(now, (row?.fetched_at ?? 0) + 1);
     await env.DB.prepare(`INSERT INTO site_requests (team_id, player_id, requested_at) VALUES (?1, NULL, ?2)
       ON CONFLICT(team_id) DO UPDATE SET player_id = NULL, requested_at = excluded.requested_at`).bind(teamId, requestedAt).run();
     return json({ teamId, fetchedAt: c?.fetched_at ?? null, requestedAt, status: 'demande' });
@@ -771,7 +775,9 @@ async function siteClubRequest(req, env, url, json) {
         ON CONFLICT(team_id) DO UPDATE SET player_id = NULL, requested_at = excluded.requested_at`).bind(teamId, now).run();
       requestedAt = now;
   }
-  return json({ teamId, name: (n && n.name) || null, crest: (n && n.crest) || null, fetchedAt: c ? c.fetched_at : null, requestedAt, players,
+  // Demande qui traîne : le site dit pourquoi.
+  const waiting = requestedAt && now - requestedAt > 120e3 ? await botWaiting(env) : undefined;
+  return json({ teamId, waiting, name: (n && n.name) || null, crest: (!foreign && n && n.crest) || null, fetchedAt: c ? c.fetched_at : null, requestedAt, players,
     extras: readExtras(row && row.extras_data, row && row.extras_at) });
 }
 
@@ -1000,13 +1006,16 @@ async function extensionRequest(req, env, url, json, internal = false) {
   if (req.method === 'POST' && url.pathname === '/v1/clubs') {
     let body; try { body = await req.json(); } catch (_) { return json({ error: 'JSON invalide' }, 400); }
     const clubs = Array.isArray(body.clubs) ? body.clubs.slice(0, MAX_CLUBS_PER_POST) : [];
-    let accepted = 0, rejected = 0;
+    let accepted = 0, rejected = 0, ignored = 0;
     const valid = [];
     for (const c of clubs) {
       const players = Array.isArray(c.players) ? c.players : null;
       const text = players ? JSON.stringify(players) : '';
       if (!isStr(c.teamId, 64) || !isInt(c.fetchedAt, 1.6e12, now + 5 * 60e3) || !players || !players.length ||
           players.length > MAX_CLUB_PLAYERS || !players.every(validPlayer) || text.length > MAX_CLUB_BYTES) { rejected++; continue; }
+      // Effectif du visiteur envoyé sous un autre club (extensions avant 2.71.4) :
+      // reçu mais ignoré, sinon l'extension le renverrait sans fin.
+      if (otherClub(players, c.teamId)) { accepted++; ignored++; continue; }
       valid.push({ c, text });
     }
     const known = new Map();
@@ -1030,7 +1039,7 @@ async function extensionRequest(req, env, url, json, internal = false) {
     for (const { c } of valid) if (typeof c.crest === 'string' && CREST_RE.test(c.crest))
       stmts.push(env.DB.prepare('UPDATE site_clubs SET crest = ?2 WHERE team_id = ?1 AND crest IS NOT ?2').bind(c.teamId, c.crest));
     if (stmts.length) await runBatch(env, stmts);
-    return json({ accepted, rejected });
+    return json({ accepted, rejected, ...(ignored ? { ignored } : {}) });
   }
 
   // Récupération : tout ce qui a changé depuis le curseur « since ».

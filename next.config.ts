@@ -8,6 +8,16 @@ const config: NextConfig = {
         hostname: "oqax3ftrhi4czkta.public.blob.vercel-storage.com",
         pathname: "/gamechase/**",
       },
+      {
+        protocol: "https",
+        hostname: "api.gamechase.io",
+        pathname: "/storage/v1/object/public/files/gamechase/**",
+      },
+      {
+        protocol: "https",
+        hostname: "gamechase.io",
+        pathname: "/portraits/**",
+      },
     ],
     minimumCacheTTL: 2592000,
   },

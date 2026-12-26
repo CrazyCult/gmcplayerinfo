@@ -1,17 +1,42 @@
 "use client";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { requestClubUpdate } from "@/app/squad/actions";
+import { refreshSyncedClub, requestClubUpdate } from "@/app/squad/actions";
+import {
+  CompanionUnavailableError,
+  requestCompanionSquad,
+} from "@/lib/companion-sync";
+
+const WAITING: Record<string, string> = {
+  login:
+    "Le serveur n’arrive plus à se connecter au jeu : il relit les joueurs un par un, ça peut prendre plusieurs minutes.",
+  slow: "Le jeu demande de ralentir : la lecture reprendra dans l’heure.",
+  blocked: "Le jeu refuse la lecture au serveur pour l’instant.",
+};
+
+/** Effectif lu tout de suite par l’extension du manager (son propre club). */
+async function syncFromCompanion(teamId: string) {
+  const payload = (await requestCompanionSquad(teamId)) as {
+    clubSync?: { teamId?: string; fetchedAt?: number };
+  } | null;
+  const sync = payload?.clubSync;
+  if (sync?.teamId !== teamId || typeof sync.fetchedAt !== "number")
+    throw new Error("GMC Companion n’a pas confirmé l’envoi de l’effectif.");
+  await refreshSyncedClub(teamId, sync.fetchedAt);
+}
 
 export default function SquadUpdateButton({
   teamId,
   requestedAt,
+  own = false,
   title,
   primary = false,
   children,
 }: {
   teamId: string;
   requestedAt: number | null;
+  /** Club du compte connecté : l’extension peut lire l’effectif directement. */
+  own?: boolean;
   /** Texte de gauche (à qui est ce club). */
   title: React.ReactNode;
   /** Bouton principal de la barre. */
@@ -34,6 +59,8 @@ export default function SquadUpdateButton({
     Boolean(since) && now - Math.max(since ?? 0, relaunched) > 120_000;
   const [sending, setSending] = useState(false);
   const [message, setMessage] = useState("");
+  const [waiting, setWaiting] = useState("");
+  const [companion, setCompanion] = useState("");
   useEffect(() => {
     if (!since) return;
     const controller = new AbortController();
@@ -57,6 +84,8 @@ export default function SquadUpdateButton({
           { cache: "no-store", signal: controller.signal },
         );
         const data = await response.json();
+        if (!controller.signal.aborted && response.ok)
+          setWaiting(WAITING[data.waiting] ?? "");
         if (
           !controller.signal.aborted &&
           response.ok &&
@@ -65,6 +94,7 @@ export default function SquadUpdateButton({
         ) {
           clearInterval(timer);
           setSince(null);
+          setCompanion("");
           setMessage("Effectif mis à jour.");
           router.refresh();
         }
@@ -83,6 +113,25 @@ export default function SquadUpdateButton({
     if (sending || (since && !stale)) return;
     setSending(true);
     setMessage("");
+    setCompanion("");
+    if (own) {
+      setMessage("Lecture de ton effectif par GMC Companion…");
+      try {
+        await syncFromCompanion(teamId);
+        setSince(null);
+        setMessage("Effectif mis à jour par GMC Companion.");
+        setSending(false);
+        router.refresh();
+        return;
+      } catch (error) {
+        // Pas d’extension ici : le serveur s’en charge. Sinon, on dit pourquoi.
+        if (!(error instanceof CompanionUnavailableError))
+          setCompanion(
+            `GMC Companion : ${error instanceof Error ? error.message : "lecture impossible."}`,
+          );
+        setMessage("");
+      }
+    }
     try {
       const result = await requestClubUpdate(teamId);
       if (result.ok) {
@@ -103,10 +152,11 @@ export default function SquadUpdateButton({
       <small className="action-bar-status" role="status">
         {message ||
           (since && stale
-            ? "Toujours en attente : tu peux relancer la demande."
+            ? waiting || "Toujours en attente : tu peux relancer la demande."
             : since
               ? "Demande envoyée : l’effectif est relu en priorité (en général dans la minute) et s’affichera ici tout seul."
               : "Relit tout l’effectif du club en priorité, même sans extension.")}
+        {companion && <> {companion}</>}
       </small>
       <div className="action-bar-actions">
         {children}

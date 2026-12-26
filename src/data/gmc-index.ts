@@ -337,6 +337,11 @@ const clubSchema = z.object({
   crest: z.string().url().nullable().optional(),
   fetchedAt: z.number().nullable(),
   requestedAt: z.number().nullable(),
+  /** Demande qui traîne : état du lecteur du serveur. */
+  waiting: z
+    .enum(["ok", "error", "login", "slow", "blocked", "off"])
+    .optional()
+    .catch(undefined),
   players: z.array(z.object({ player: playerSchema, light: z.boolean() })),
   /** Lu dans le jeu par l’extension du manager : réglages et prêts en cours. */
   extras: z
