@@ -35,14 +35,10 @@ import LazyFold from "./UI/LazyFold";
 import Gmc2 from "./UI/Gmc2";
 import { countryFr } from "@/lib/countries";
 import LoadFullButton from "./LoadFullButton";
+import { gameCrest, gamePortrait } from "@/lib/game-images";
 
 export function portraitUrl(player: Player) {
-  const url = player.portraitUrl;
-  return url?.startsWith(
-    "https://oqax3ftrhi4czkta.public.blob.vercel-storage.com/gamechase/",
-  )
-    ? url
-    : "/assets/placeholder.svg";
+  return gamePortrait(player.portraitUrl) ?? "/assets/placeholder.svg";
 }
 export default function PlayerView({
   player,
@@ -172,20 +168,17 @@ export default function PlayerView({
                       prefetch={false}
                       title="Voir l’effectif de ce club"
                     >
-                      {club.crest &&
-                        /^https:\/\/[a-z0-9]+\.public\.blob\.vercel-storage\.com\//.test(
-                          club.crest,
-                        ) && (
-                          // eslint-disable-next-line @next/next/no-img-element
-                          <img
-                            className="kicker-crest"
-                            src={club.crest}
-                            alt=""
-                            width={18}
-                            height={18}
-                            referrerPolicy="no-referrer"
-                          />
-                        )}
+                      {club.crest && gameCrest(club.crest) && (
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          className="kicker-crest"
+                          src={club.crest}
+                          alt=""
+                          width={18}
+                          height={18}
+                          referrerPolicy="no-referrer"
+                        />
+                      )}
                       {club.name ?? "Club inconnu"}
                     </Link>
                   ) : (
@@ -252,10 +245,7 @@ export default function PlayerView({
             </div>
           </div>
         </div>
-        {club?.crest &&
-        /^https:\/\/[a-z0-9]+\.public\.blob\.vercel-storage\.com\//.test(
-          club.crest,
-        ) ? (
+        {club?.crest && gameCrest(club.crest) ? (
           <div className="mini-crest">
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img

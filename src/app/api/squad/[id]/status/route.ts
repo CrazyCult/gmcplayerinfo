@@ -16,7 +16,11 @@ export async function GET(
         revalidateTag(playerTag(player.id), { expire: 0 });
     }
     return Response.json(
-      { fetchedAt: club.fetchedAt, requestedAt: club.requestedAt },
+      {
+        fetchedAt: club.fetchedAt,
+        requestedAt: club.requestedAt,
+        waiting: club.waiting,
+      },
       { headers: { "Cache-Control": "no-store" } },
     );
   } catch {
